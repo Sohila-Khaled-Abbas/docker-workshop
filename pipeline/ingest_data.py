@@ -1,13 +1,19 @@
-#!/usr/bin/env python
-# coding: utf-8
+#!/usr/bin/env python3
+"""Download a monthly NYC TLC Yellow Taxi CSV and append it to PostgreSQL."""
 
-import pandas as pd
-from sqlalchemy import create_engine
-from tqdm.auto import tqdm
+from __future__ import annotations
+
+import re
+from collections.abc import Iterator
+
 import click
+import pandas as pd
+from sqlalchemy import URL, create_engine
+from sqlalchemy.engine import Engine
+from tqdm.auto import tqdm
 
 
-dtype = {
+COLUMN_TYPES = {
     "VendorID": "Int64",
     "passenger_count": "Int64",
     "trip_distance": "float64",
@@ -23,92 +29,117 @@ dtype = {
     "tolls_amount": "float64",
     "improvement_surcharge": "float64",
     "total_amount": "float64",
-    "congestion_surcharge": "float64"
+    "congestion_surcharge": "float64",
 }
 
-parse_dates = [
-    "tpep_pickup_datetime",
-    "tpep_dropoff_datetime"
-]
+PARSE_DATES = ["tpep_pickup_datetime", "tpep_dropoff_datetime"]
+DATA_URL = (
+    "https://github.com/DataTalksClub/nyc-tlc-data/releases/download/yellow/"
+    "yellow_tripdata_{year:04d}-{month:02d}.csv.gz"
+)
+
+
+def iter_chunks(url: str, chunksize: int) -> Iterator[pd.DataFrame]:
+    """Yield CSV chunks from the remote monthly release."""
+    reader = pd.read_csv(
+        url,
+        dtype=COLUMN_TYPES,
+        parse_dates=PARSE_DATES,
+        chunksize=chunksize,
+    )
+    yield from reader
 
 
 def ingest_data(
-        url: str,
-        engine,
-        target_table: str,
-        chunksize: int = 100000,
-) -> pd.DataFrame:
-    df_iter = pd.read_csv(
-        url,
-        dtype=dtype,
-        parse_dates=parse_dates,
-        iterator=True,
-        chunksize=chunksize
-    )
+    url: str,
+    engine: Engine,
+    target_table: str,
+    chunksize: int = 100_000,
+) -> int:
+    """Append the source file in chunks and return the number of inserted rows."""
+    if chunksize <= 0:
+        raise ValueError("chunksize must be a positive integer.")
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", target_table):
+        raise ValueError("target_table must be a simple SQL identifier.")
 
-    first_chunk = next(df_iter)
-
-    first_chunk.head(0).to_sql(
-        name=target_table,
-        con=engine,
-        if_exists="replace"
-    )
-
-    print(f"Table {target_table} created")
-
-    first_chunk.to_sql(
-        name=target_table,
-        con=engine,
-        if_exists="append"
-    )
-
-    print(f"Inserted first chunk: {len(first_chunk)}")
-
-    for df_chunk in tqdm(df_iter):
-        df_chunk.to_sql(
+    total_rows = 0
+    for chunk in tqdm(iter_chunks(url, chunksize), desc="Ingesting CSV chunks"):
+        if chunk.empty:
+            continue
+        chunk.to_sql(
             name=target_table,
             con=engine,
-            if_exists="append"
+            if_exists="append",
+            index=False,
+            method="multi",
+            chunksize=min(chunksize, 10_000),
         )
-        print(f"Inserted chunk: {len(df_chunk)}")
+        total_rows += len(chunk)
 
-    print(f'done ingesting to {target_table}')
+    if total_rows == 0:
+        raise ValueError(
+            "The source file contained no rows. No data was inserted."
+        )
 
-def run():
-    pg_user = 'root'
-    pg_pass = 'root'
-    pg_host = 'localhost'
-    pg_port = '5432'
-    pg_db = 'ny_taxi'
-    year = 2021
-    month = 1
-    chunksize = 100000
-    
+    return total_rows
+
+
 @click.command()
-@click.option('--pg-user', default='root', help='PostgreSQL username')
-@click.option('--pg-pass', default='root', help='PostgreSQL password')
-@click.option('--pg-host', default='localhost', help='PostgreSQL host')
-@click.option('--pg-port', default='5432', help='PostgreSQL port')
-@click.option('--pg-db', default='ny_taxi', help='PostgreSQL database name')
-@click.option('--year', default=2021, type=int, help='Year of the data')
-@click.option('--month', default=1, type=int, help='Month of the data')
-@click.option('--chunksize', default=100000, type=int, help='Chunk size for ingestion')
-@click.option('--target-table', default='yellow_taxi_data', help='Target table name')
-
-def run(pg_user, pg_pass, pg_host, pg_port, pg_db, year, month, chunksize, target_table):
-    target_table = 'yellow_taxi_data'
-
-    engine = create_engine(f'postgresql://{pg_user}:{pg_pass}@{pg_host}:{pg_port}/{pg_db}')
-    url_prefix = 'https://github.com/DataTalksClub/nyc-tlc-data/releases/download/yellow'
-
-    url = f'{url_prefix}/yellow_tripdata_{year:04d}-{month:02d}.csv.gz'
-
-    ingest_data(
-        url=url,
-        engine=engine,
-        target_table=target_table,
-        chunksize=chunksize
+@click.option("--pg-user", envvar="POSTGRES_USER", required=True, help="PostgreSQL username.")
+@click.option(
+    "--pg-pass",
+    envvar="POSTGRES_PASSWORD",
+    prompt=True,
+    hide_input=True,
+    help="PostgreSQL password. Use POSTGRES_PASSWORD to avoid an interactive prompt.",
+)
+@click.option("--pg-host", envvar="POSTGRES_HOST", default="localhost", show_default=True)
+@click.option("--pg-port", envvar="POSTGRES_PORT", default=5432, type=int, show_default=True)
+@click.option("--pg-db", envvar="POSTGRES_DB", required=True, help="PostgreSQL database.")
+@click.option("--year", default=2021, type=click.IntRange(min=2000, max=2100), show_default=True)
+@click.option("--month", default=1, type=click.IntRange(min=1, max=12), show_default=True)
+@click.option("--chunksize", default=100_000, type=click.IntRange(min=1), show_default=True)
+@click.option("--target-table", default="yellow_taxi_data", show_default=True)
+def main(
+    pg_user: str,
+    pg_pass: str,
+    pg_host: str,
+    pg_port: int,
+    pg_db: str,
+    year: int,
+    month: int,
+    chunksize: int,
+    target_table: str,
+) -> None:
+    """Ingest one month of NYC TLC Yellow Taxi data."""
+    database_url = URL.create(
+        "postgresql+psycopg2",
+        username=pg_user,
+        password=pg_pass,
+        host=pg_host,
+        port=pg_port,
+        database=pg_db,
     )
 
-if __name__ == '__main__':
-    run()
+    engine = create_engine(database_url, pool_pre_ping=True)
+    source_url = DATA_URL.format(year=year, month=month)
+
+    try:
+        inserted = ingest_data(
+            url=source_url,
+            engine=engine,
+            target_table=target_table,
+            chunksize=chunksize,
+        )
+        click.echo(
+            f"Inserted {inserted:,} rows from {year:04d}-{month:02d} "
+            f"into {pg_db}.{target_table}."
+        )
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    finally:
+        engine.dispose()
+
+
+if __name__ == "__main__":
+    main()
