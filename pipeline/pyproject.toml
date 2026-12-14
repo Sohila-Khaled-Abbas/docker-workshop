@@ -1,10 +1,11 @@
 [project]
-name = "pipeline"
+name = "nyc-yellow-taxi-ingestion"
 version = "0.1.0"
-description = "Add your description here"
+description = "Chunked NYC TLC Yellow Taxi CSV ingestion into PostgreSQL"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+    "click>=8.1.7",
     "pandas>=2.3.3",
     "psycopg2-binary>=2.9.11",
     "pyarrow>=22.0.0",
