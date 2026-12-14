@@ -72,7 +72,7 @@ def ingest_data(
             if_exists="append",
             index=False,
             method="multi",
-            chunksize=min(chunksize, 10_000),
+            chunksize=min(chunksize, 1_000),
         )
         total_rows += len(chunk)
 
